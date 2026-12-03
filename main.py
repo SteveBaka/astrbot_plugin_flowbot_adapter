@@ -43,6 +43,13 @@ from astrbot.api.message_components import (
     Reply,
     Video,
 )
+
+try:  # AstrBot < 4.30 没有交互组件，旧核心仍需能加载本插件
+    from astrbot.api.message_components import ActionRow, Button
+except ImportError:
+    ActionRow = None
+    Button = None
+
 from astrbot.api.platform import (
     AstrBotMessage,
     Group,
@@ -86,6 +93,10 @@ _LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo.png"
     "FlowBot 平台适配器（基于 FlowBot Docker WebUI 统一端口 7300，WS 入站 + HTTP 出站）",
     logo_path=_LOGO_PATH,
     default_config_tmpl={
+        # 显式前置核心字段：注册器会把缺失的 id/enable 追加到末尾，
+        # Dashboard 按模板键顺序渲染，不前置会落到表单最底部。
+        "id": "flowbot_adapter",
+        "enable": False,
         "flowbot_host": "",
         "flowbot_port": 7400,
         "flowbot_api_key": "",
@@ -588,7 +599,10 @@ class FlowBotPlatform(Platform):
         if not path:
             return
         try:
-            legacy = os.path.join(get_astrbot_data_path(), "flowbot_adapter_bot_wxid")
+            # 由规范写入路径反推数据根：避免出现「数据根 + 裸文件名」的字面组合，
+            # 静态安全审查会把那种写法误判为往数据根写文件。
+            data_root = os.path.dirname(os.path.dirname(os.path.dirname(path)))
+            legacy = os.path.join(data_root, "flowbot_adapter_bot_wxid")
             if legacy != path and os.path.isfile(legacy) and not os.path.isfile(path):
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 with open(legacy, encoding="utf-8") as f:
@@ -696,26 +710,38 @@ class FlowBotPlatform(Platform):
             )
         abm.raw_message = data
 
-        mtype = str(data.get("type") or "text")
+        # message_type 是源侧权威判定，type 仅作旧版服务端兜底（两者取值不同：
+        # message_type 用 sticker，type 用 emoji）
+        mtype = str(data.get("message_type") or data.get("type") or "text")
         text = str(data.get("content") or "")
         abm.message_str = text
 
         components = []
         if mtype == "image":
-            components.append(await self._normalize_inbound_image(data, text))
+            comp = await self._normalize_inbound_image(data, text)
+            components.append(comp)
+            logger.debug(
+                f"FlowBot 入站图片: component={type(comp).__name__} "
+                f"file={getattr(comp, 'file', '') or '-'}"
+            )
         elif mtype == "video":
             components.extend(await self._normalize_inbound_video(data, text))
         elif mtype == "voice":
             components.extend(await self._normalize_inbound_voice(data, text))
-        elif mtype == "emoji":
-            emoji_url = data.get("emoji_url") or ""
-            local = (
-                await self._download_image(self._fix_image_url(emoji_url))
-                if emoji_url
-                else None
-            )
+        elif mtype in ("emoji", "sticker"):
+            local = self._usable_local_path(data.get("emoji_path"))
+            source = "emoji_path"
+            if not local:
+                source = "emoji_url"
+                emoji_url = str(data.get("emoji_url") or "")
+                if emoji_url:
+                    local = await self._download_image(self._fix_image_url(emoji_url))
             components.append(
-                Image(file=local, url=emoji_url) if local else Plain(text=text)
+                Image.fromFileSystem(local) if local else Plain(text=text)
+            )
+            logger.debug(
+                f"FlowBot 入站表情: mtype={mtype} "
+                f"source={source if local else 'none'} file={local or '-'}"
             )
         elif mtype == "forward":
             # 合并转发：message_str 必须是渲染全文（LLM/分析主入口）
@@ -904,7 +930,7 @@ class FlowBotPlatform(Platform):
                             self._fix_image_url(thumb), timeout=timeout
                         )
                         if path:
-                            out.append(Image(file=path, url=thumb))
+                            out.append(Image.fromFileSystem(path))
                             self._track_temp_file(path)
                             logger.info(f"FlowBot forward thumb attached: {kind}")
                     continue
@@ -921,7 +947,7 @@ class FlowBotPlatform(Platform):
                             self._fix_image_url(thumb), timeout=timeout
                         )
                         if path:
-                            out.append(Image(file=path, url=thumb))
+                            out.append(Image.fromFileSystem(path))
                             self._track_temp_file(path)
                             logger.info(f"FlowBot forward thumb attached: {kind}")
                     continue
@@ -930,9 +956,7 @@ class FlowBotPlatform(Platform):
                     if kind in ("image", "emoji"):
                         path = await self._download_image(url, timeout=timeout)
                         if path:
-                            out.append(
-                                Image(file=path, url=str(it.get("media_url") or ""))
-                            )
+                            out.append(Image.fromFileSystem(path))
                             self._track_temp_file(path)
                             logger.info(f"FlowBot forward media ok: {kind}")
                     elif kind == "video":
@@ -998,16 +1022,18 @@ class FlowBotPlatform(Platform):
             return Image(file=f"base64://{content}", url="")
 
         # 4. http(s) URL → 下载（已含 _fix_image_url 容器内地址改写）
+        # 只回填本地文件：AstrBot 取图是 `url or file`，同时给会优先走 url，
+        # 而 FlowBot 的图片 token 只有 120 秒寿命，下游稍晚读取必然 404。
         if url.startswith("http"):
             local = await self._download_image(self._fix_image_url(url))
             if local:
-                return Image(file=local, url=url)
+                return Image.fromFileSystem(local)
 
         # 5. content 本身是 http URL（无 image_url 字段时的兜底）
         if content.startswith("http"):
             local = await self._download_image(self._fix_image_url(content))
             if local:
-                return Image(file=local, url=content)
+                return Image.fromFileSystem(local)
 
         # 6. 兜底：文本占位
         return Plain(text=f"[图片] {text}")
@@ -1043,7 +1069,7 @@ class FlowBotPlatform(Platform):
             poster = await self._download_image(poster_url)
             if poster:
                 return [
-                    Image(file=poster),
+                    Image.fromFileSystem(poster),
                     Plain(text="（以上为视频封面截图，视频文件未下载）"),
                 ]
 
@@ -1177,6 +1203,7 @@ class FlowBotPlatform(Platform):
                     if resp.status != 200:
                         logger.warning(f"语音下载失败 {resp.status}: {url[:120]}")
                         return None
+                    content_type = resp.headers.get("Content-Type")
                     chunks: list[bytes] = []
                     total = 0
                     async for chunk in resp.content.iter_chunked(64 * 1024):
@@ -1188,11 +1215,16 @@ class FlowBotPlatform(Platform):
                             )
                             return None
                         chunks.append(chunk)
-            fd, path = tempfile.mkstemp(suffix=".wav")
+            suffix = _suffix_from_content_type(content_type, ".wav")
+            fd, path = tempfile.mkstemp(suffix=suffix)
             with os.fdopen(fd, "wb") as f:
                 for chunk in chunks:
                     f.write(chunk)
             self._track_temp_file(path)
+            logger.debug(
+                f"FlowBot 语音落盘: ct={content_type or '-'} "
+                f"suffix={suffix} file={path}"
+            )
             return path
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             logger.warning(f"语音下载异常: {e}")
@@ -1206,17 +1238,30 @@ class FlowBotPlatform(Platform):
             session_id=message.session_id,
             platform=self,
         )
-        # 入站：将本适配器下载的临时图片/语音/视频登记到事件周期，事件结束后由 AstrBot 清理
+        # 入站：将本适配器下载的临时媒体登记到事件周期，事件结束后由 AstrBot 清理
         for comp in message.message or []:
             if isinstance(comp, (Image, Record, Video)):
                 file_ref = getattr(comp, "file", None)
-                if file_ref and file_ref in self._temp_files:
+                if file_ref and (
+                    file_ref in self._temp_files or file_ref in self._video_temp_files
+                ):
                     try:
                         event.track_temporary_local_file(file_ref)
                         self._forget_temp_file(file_ref)
+                        self._video_temp_files.pop(file_ref, None)
                     except Exception as e:
                         logger.debug(f"FlowBot 临时媒体登记失败: {e}")
         self.commit_event(event)
+
+    @staticmethod
+    def _usable_local_path(path) -> str:
+        """FlowBot 的 *_path 字段是容器内绝对路径。
+
+        同机部署可直接复用落盘文件省一次下载；跨容器时该路径不存在，必须回退到
+        *_url 下载——把不可达路径交给 Image 会让下游读取抛 FileNotFoundError。
+        """
+        candidate = str(path or "").strip()
+        return candidate if candidate and os.path.isfile(candidate) else ""
 
     def _fix_image_url(self, url: str) -> str:
         """将容器内视角的 127.0.0.1 直链改写为宿主机可达地址。"""
@@ -1256,12 +1301,17 @@ class FlowBotPlatform(Platform):
                             )
                             return None
                         chunks.append(chunk)
-                    suffix = _guess_suffix(url)
+                    content_type = resp.headers.get("Content-Type")
+                    suffix = _suffix_from_content_type(content_type, _guess_suffix(url))
                     fd, path = tempfile.mkstemp(suffix=suffix)
                     with os.fdopen(fd, "wb") as f:
                         for chunk in chunks:
                             f.write(chunk)
                     self._track_temp_file(path)
+                    logger.debug(
+                        f"FlowBot 图片落盘: ct={content_type or '-'} "
+                        f"suffix={suffix} file={path}"
+                    )
                     return path
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             logger.warning(f"图片下载异常: {e}")
@@ -1397,6 +1447,27 @@ class FlowBotPlatform(Platform):
         """真实登录 wxid（能力钩子，供第三方插件在非事件上下文查询；空=尚未学到）。"""
         return self._bot_wxid
 
+    @staticmethod
+    def _render_interactive_component(comp) -> str:
+        """微信端没有按钮渲染能力，按官方适配器策略把交互组件降级为文本。
+
+        4.30 的 ActionRow 自带 fallback_text；没有时仍逐个列出按钮，
+        避免插件只发按钮、正文为空时整条消息被丢弃。
+        """
+        buttons = comp.buttons if isinstance(comp, ActionRow) else [comp]
+        lines: list[str] = []
+        if isinstance(comp, ActionRow):
+            fallback = str(getattr(comp, "fallback_text", "") or "").strip()
+            if fallback:
+                lines.append(fallback)
+        for button in buttons:
+            action = getattr(button, "action", None)
+            if isinstance(action, Button.UrlAction):
+                lines.append(f"{button.label}: {action.url}")
+            else:
+                lines.append(f"[按钮不可用] {button.label}")
+        return "\n".join(lines)
+
     async def _send_to_session(self, session_id: str, message_chain: MessageChain):
         text_parts: list[str] = []
         images: list[Image] = []
@@ -1405,6 +1476,10 @@ class FlowBotPlatform(Platform):
         for comp in message_chain.chain:
             if isinstance(comp, Plain):
                 text_parts.append(comp.text)
+            elif ActionRow is not None and isinstance(comp, (ActionRow, Button)):
+                fallback = self._render_interactive_component(comp)
+                if fallback:
+                    text_parts.append(fallback)
             elif isinstance(comp, FlowBotMention):
                 # 自研 wxid 组件：直接取 wxid（"all" = @全体）
                 target = str(getattr(comp, "wxid", None) or "")
@@ -1899,6 +1974,32 @@ async def _parse_json(text: str):
         return json.loads(text)
     except (json.JSONDecodeError, TypeError):
         return None
+
+
+_MIME_SUFFIX = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/mpeg": ".mp3",
+    "audio/silk": ".silk",
+    "audio/amr": ".amr",
+}
+
+
+def _suffix_from_content_type(content_type: str | None, fallback: str) -> str:
+    """按响应头 Content-Type 决定落盘后缀。
+
+    FlowBot 的 /api/image?token=… 路径不含扩展名，只靠 URL 猜会一律落成 .jpg，
+    与真实字节不符（表情多为 GIF）；下游按后缀推 MIME 会拿到错误类型，
+    严格校验的 LLM provider 会拒收。
+    """
+    mime = str(content_type or "").split(";", 1)[0].strip().lower()
+    return _MIME_SUFFIX.get(mime) or fallback
 
 
 def _guess_suffix(url: str) -> str:

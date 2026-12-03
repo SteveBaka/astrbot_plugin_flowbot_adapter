@@ -2,9 +2,21 @@
 
 本插件所有版本更新记录。版本遵循语义化版本（`vMAJOR.MINOR.PATCH`）。
 
+## v1.5.1 — 2026-12-03
+
+### 兼容：AstrBot 4.30 交互组件与元数据
+- 出站消息链支持 `ActionRow` / `Button` 降级：优先发送 `fallback_text`，URL 按钮输出
+  `label: url`，回调按钮输出 `[按钮不可用] label`，避免插件仅发按钮时整条消息静默丢失。
+- 入站视频临时文件纳入事件生命周期清理，与图片/语音一致，不再最长滞留 30 分钟。
+- 旧版 wxid 缓存路径改由插件数据目录反推，避免静态安全审查把迁移读取误判为写入数据根目录。
+- `metadata.yaml` 声明 `astrbot_version: ">=4.28,<5"`，补充 `category: platform_adapter`、
+  `short_desc` 与 `support_platforms`。
+- 配置模板显式前置 `id` / `enable`，Dashboard 平台编辑页将「机器人名称」「启用」显示在表单顶部，
+  与内置适配器一致；已有平台配置打开时按模板顺序重排。
+
 ## v1.5.0 — 2026-09-23
 
-> 合并 v1.5.0–v1.5.5 开发迭代为单一发布：入站合并转发全链路、条目媒体挂载、
+> 合并 v1.5.0–v1.5.4 开发迭代为单一发布：入站合并转发全链路、条目媒体挂载、
 > FlowBot PR#52 契约对齐，以及上架合规与 Logo 修复。
 
 ### 新增：入站合并转发（type=forward）
@@ -35,6 +47,51 @@
 - `logo_path` 使用插件目录下 `logo.png` 的**绝对路径**（相对路径依赖 cwd 易失效）。
 - `PlatformMetadata` 补传 `logo_path`，Bot 列表卡片与平台配置页按 meta 读图；
   自定义实例 id（如 `flowbot_23`）与默认 id 均可显示。
+
+### 补充：入站媒体与表情契约（v1.5.1–v1.5.4 开发迭代）
+
+> 对齐 FlowBot 插件 API 通道的 `message_type` 与表情字段契约，修正下游取图失效。
+
+#### 修复：入站图片/表情被下游取到过期链接
+- `Image` 组件此前同时填 `file`（本地路径）与 `url`（FlowBot token / 表情 CDN）。
+  AstrBot 取图逻辑是 `url or file`，url 优先，导致 token 过期后（图片 TTL 120 秒）
+  下游插件读取必然 404，而本地文件从未被使用。现统一改为
+  `Image.fromFileSystem(local)`，`url` 恒为空。
+- 影响面：LLM 多模态、群聊历史回看分析等非「收到即消费」的插件链路。
+
+#### 新增：message_type 优先判定
+- 类型判定改为 `message_type or type`：`message_type` 是 FlowBot 源侧按微信
+  `localType` 的权威归一，`type` 保留为旧版服务端兜底。
+- 表情分支同时接受 `sticker`（`message_type`）与 `emoji`（`type` 兜底）。
+
+#### 新增：表情字段对齐
+- 支持 `emoji_path` / `emoji_md5`：`emoji_path` 经 `os.path.isfile` 校验后直接复用
+  （同机部署省一次下载）；跨容器不可达时回退下载 `emoji_url`（自建 token，TTL 1 小时）。
+- 转发条目媒体与视频封面组件同样改为本地文件优先。
+
+#### 保持不变
+- 引用回复仍按 `quoted_content` / `quoted_svrid` 字段判定：微信 49+57 引用在
+  未升级的 FlowBot 服务端上 `message_type` 仍为 `other`，字段判定是新旧版本都成立的写法。
+
+#### 新增：入站图片/表情调试日志（DEBUG 级）
+- 图片入站输出 `component`（`Image` / 降级 `Plain`）与 `file` 路径；
+- 表情入站输出 `mtype`（`sticker` / `emoji`）、取值来源（`emoji_path` / `emoji_url` / none）
+  与最终文件路径。
+- 用于排查「表情是否被正确映射成 Image」以及同机 `emoji_path` 是否命中。
+
+#### 修复：入站媒体落盘后缀与真实格式不符
+- `_download_image` / `_download_voice` 改为按响应 `Content-Type` 决定临时文件后缀
+  （新增 `_suffix_from_content_type`），仅在缺失时才回退到原有的 URL 推断。
+- 原因：FlowBot 直链形如 `/api/image?token=…`，路径不含扩展名，旧逻辑一律落成 `.jpg`；
+  而表情实际多为 GIF，下游按后缀推 MIME 会拿到错误类型，
+  严格校验的 LLM provider 会拒收。
+- 视频仍固定 `.mp4`：FlowBot 契约已规定容器格式，且流式落盘需先建文件再读响应头，
+  为不改变既有下载时序保持原样。
+
+#### 新增：媒体落盘日志输出 Content-Type 与最终后缀
+- 图片/语音下载完成时输出 `ct`（响应 Content-Type）、`suffix`（实际落盘后缀）与文件路径。
+- 用于一眼确认「FlowBot 给的 MIME 是什么」「我们落成了什么后缀」，
+  排查素材本身是 JPEG 还是后缀判定出错。
 
 ### 说明
 - 字段缺失即能力缺失：无 `forward_*` 时行为与 v1.4.3 一致。

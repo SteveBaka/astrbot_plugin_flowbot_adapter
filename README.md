@@ -4,6 +4,8 @@ FlowBot 平台适配器：通过 **FlowBot Docker WebUI 统一端口**连接微�
 
 请搭配[FlowBot](https://github.com/SteveBaka/FlowBot)使用，如果喜欢的话请点一个 Star，谢谢。
 
+> 运行要求：AstrBot **4.28+**（AstrBot 4.30 起还要求 Python 3.12+）。
+
 ## 架构
 
 ```
@@ -86,6 +88,7 @@ avatar = await platform.get_member_avatar_url(groups[0].group_id, "wxid_xxx")
 - 群/成员查询（第三方插件可用）：`get_group_list` / `get_group_info` / `get_member_list` / `get_member_info`（懒加载 + 60s 缓存）
 - 头像：入站推送 `avatar_url` 随 `raw_message` 透传；`get_group_avatar` / `get_member_avatar_url` 查询群/成员头像
 - 文件发送：flowbot Linux 容器不支持，`File` 组件记 warning 降级日志
+- 按钮降级（AstrBot 4.30+）：`ActionRow` / `Button` 在微信端无渲染能力，优先发送 `fallback_text`，URL 按钮输出 `label: url`，回调按钮输出 `[按钮不可用] label`
 
 ## 分段发送
 
@@ -93,6 +96,13 @@ avatar = await platform.get_member_avatar_url(groups[0].group_id, "wxid_xxx")
 - `at_users` 与引用（`reply_to`）仅挂在第一条分段上，后续分段为纯文本
 - 兜底 outputpro 等分段插件（其 `SplitStep` 平台白名单不含本适配器，不会对 FlowBot 平台拆分）；若上游已拆段发送，到适配器的每条消息天然无空行，本逻辑不会重复触发
 - 开关 `flowbot_text_split_enabled`（默认开）
+
+## 临时文件与缓存
+
+- 入站图片/语音/视频下载到系统临时目录并登记到当前事件，事件处理结束后由 AstrBot 统一删除。
+- 未挂载到事件的临时文件留在适配器登记表：普通媒体超过 100 个时清理最旧；出站视频独立池上限 10 个、TTL 30 分钟。
+- 适配器终止时清空上述全部临时文件。
+- 机器人 wxid 缓存持久化在 `data/plugin_data/astrbot_plugin_flowbot_adapter/flowbot_adapter_bot_wxid`，不自动清理；旧版数据根目录缓存会在首次启动时迁移并删除。
 
 ## 机器人身份（self_id 链路）
 
